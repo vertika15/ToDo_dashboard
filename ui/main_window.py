@@ -1,94 +1,134 @@
-from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QLineEdit, QPushButton,
-    QListWidget, QListWidgetItem, QMessageBox, QHBoxLayout, QLabel
+
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLineEdit,
+    QPushButton, QListWidget, QListWidgetItem, QLabel, QComboBox, QMessageBox
 )
-from PyQt5.QtCore import Qt
+from PySide6.QtCore import Qt, Slot
 from core.zmq_client import ZMQClient
-from core.data_classes import Task
 
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("✅ To-Do Dashboard (ZMQ + PyQt5)")
-        self.layout = QVBoxLayout()
-        self.zmq_client = ZMQClient()
+        self.setWindowTitle("todo_dashboard")
+        self.resize(560, 420)
 
-        self.input_field = QLineEdit()
-        self.input_field.setPlaceholderText("Enter a new task...")
+        main_layout = QVBoxLayout(self)
 
-        self.add_button = QPushButton("Add Task")
-        self.task_list = QListWidget()
+        input_row = QHBoxLayout()
+        self.input = QLineEdit()
+        self.input.setPlaceholderText("Enter a new task...")
+        self.add_btn = QPushButton("Add Task")
+        input_row.addWidget(self.input)
+        input_row.addWidget(self.add_btn)
+        main_layout.addLayout(input_row)
 
-        self.layout.addWidget(self.input_field)
-        self.layout.addWidget(self.add_button)
-        self.layout.addWidget(self.task_list)
-        self.setLayout(self.layout)
+        self.list_widget = QListWidget()
+        main_layout.addWidget(self.list_widget)
 
-        self.add_button.clicked.connect(self.add_task)
+        self._items = {}
 
-    def add_task(self):
-        task_name = self.input_field.text().strip()
-        if not task_name:
-            QMessageBox.warning(self, "Warning", "Please enter a task name.")
+        self.client = ZMQClient()
+        self.client.emitter.broadcast.connect(self.on_broadcast)
+
+        self.add_btn.clicked.connect(self.on_add_clicked)
+
+    def on_add_clicked(self):
+        name = self.input.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Empty task", "Please enter a task name.")
             return
+        self.client.send_action("add", name=name)
+        self.input.clear()
 
-        task = Task(name=task_name)
-        response = self.zmq_client.send_task({"action": "add", "name": task.name})
-        self.add_task_item(task, response["status"])
-        self.input_field.clear()
-
-    def add_task_item(self, task, status):
-        """Creates a task row with status + delete buttons"""
-        item_widget = QWidget()
+    def _create_row_widget(self, name, status):
+        widget = QWidget()
         layout = QHBoxLayout()
-        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setContentsMargins(6, 3, 6, 3)
 
-        # Task name
-        task_label = QLabel(task.name)
-        task_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        label = QLabel(name)
+        label.setMinimumWidth(220)
 
-        # Status toggle
-        status_button = QPushButton(status)
-        status_button.setCheckable(True)
-        status_button.setChecked(status == "Completed")
-        self._update_status_color(status_button, status)
-        status_button.clicked.connect(lambda: self.toggle_status(task, status_button))
 
-        # Delete button
-        delete_button = QPushButton("🗑 Delete")
-        delete_button.clicked.connect(lambda: self.delete_task(task, item_widget))
+        combo = QComboBox()
+        combo.addItems(["Pending", "Completed"])
+        combo.setCurrentText(status)
+        combo.currentTextChanged.connect(lambda new, n=name: self._on_status_changed(n, new))
 
-        layout.addWidget(task_label)
-        layout.addWidget(status_button)
-        layout.addWidget(delete_button)
-        item_widget.setLayout(layout)
+        delete_btn = QPushButton("🗑")
+        delete_btn.setFixedWidth(36)
+        delete_btn.clicked.connect(lambda _, n=name: self._on_delete_clicked(n))
 
+        layout.addWidget(label)
+        layout.addStretch()
+        layout.addWidget(combo)
+        layout.addWidget(delete_btn)
+        widget.setLayout(layout)
+        return widget, combo
+
+    def _add_item(self, name, status):
+        if name in self._items:
+            self._update_item(name, status)
+            return
         item = QListWidgetItem()
-        item.setSizeHint(item_widget.sizeHint())
-        self.task_list.addItem(item)
-        self.task_list.setItemWidget(item, item_widget)
+        widget, combo = self._create_row_widget(name, status)
+        item.setSizeHint(widget.sizeHint())
+        self.list_widget.addItem(item)
+        self.list_widget.setItemWidget(item, widget)
+        self._items[name] = (item, widget, combo)
 
-    def _update_status_color(self, button, status):
-        """Color-code the status button"""
-        if status == "Completed":
-            button.setStyleSheet("background-color: lightgreen;")
+    def _update_item(self, name, status):
+        if name not in self._items:
+            self._add_item(name, status)
+            return
+        item, widget, combo = self._items[name]
+
+        combo.blockSignals(True)
+        combo.setCurrentText(status)
+        combo.blockSignals(False)
+
+    def _remove_item(self, name):
+        if name not in self._items:
+            return
+        item, widget, combo = self._items.pop(name)
+        for i in range(self.list_widget.count()):
+            if self.list_widget.item(i) is item:
+                self.list_widget.takeItem(i)
+                return
+
+
+    def _on_status_changed(self, name, new_status):
+
+        self.client.send_action("toggle", name=name)
+
+    def _on_delete_clicked(self, name):
+        self.client.send_action("delete", name=name)
+
+    @Slot(dict)
+    def on_broadcast(self, msg: dict):
+        mtype = msg.get("type")
+        payload = msg.get("payload", {})
+
+        if mtype == "add":
+            name = payload.get("name")
+            status = payload.get("status", "Pending")
+            self._add_item(name, status)
+
+        elif mtype == "toggle":
+            name = payload.get("name")
+            status = payload.get("status", "Pending")
+            self._update_item(name, status)
+
+        elif mtype == "delete":
+            name = payload.get("name")
+            self._remove_item(name)
+
+        elif mtype == "snapshot":
+            tasks = payload.get("tasks", [])
+            snap_names = {t["name"] for t in tasks}
+            local_names = set(self._items.keys())
+            for missing in local_names - snap_names:
+                self._remove_item(missing)
+            for t in tasks:
+                self._add_item(t["name"], t["status"])
         else:
-            button.setStyleSheet("background-color: lightcoral;")
-
-    def toggle_status(self, task, button):
-        """Toggles status (Pending/Completed) in UI & server"""
-        response = self.zmq_client.send_task({"action": "toggle", "name": task.name})
-        new_status = response["status"]
-        button.setText(new_status)
-        button.setChecked(new_status == "Completed")
-        self._update_status_color(button, new_status)
-
-    def delete_task(self, task, item_widget):
-        """Deletes task in UI & server"""
-        response = self.zmq_client.send_task({"action": "delete", "name": task.name})
-        for i in range(self.task_list.count()):
-            item = self.task_list.item(i)
-            if self.task_list.itemWidget(item) == item_widget:
-                self.task_list.takeItem(i)
-                break
-        QMessageBox.information(self, "Deleted", response["message"])
+            print("Unknown broadcast type:", mtype)
