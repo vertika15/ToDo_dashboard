@@ -1,134 +1,91 @@
-
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLineEdit,
-    QPushButton, QListWidget, QListWidgetItem, QLabel, QComboBox, QMessageBox
+    QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton,
+    QListWidget, QListWidgetItem, QLabel, QComboBox
 )
-from PySide6.QtCore import Qt, Slot
+from PySide6.QtCore import Slot
 from core.zmq_client import ZMQClient
+
 
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("todo_dashboard")
-        self.resize(560, 420)
+        self.setWindowTitle("Synced To-Do Dashboard")
+        self.resize(600, 400)
 
-        main_layout = QVBoxLayout(self)
+        layout = QVBoxLayout(self)
 
-        input_row = QHBoxLayout()
+        row = QHBoxLayout()
         self.input = QLineEdit()
-        self.input.setPlaceholderText("Enter a new task...")
-        self.add_btn = QPushButton("Add Task")
-        input_row.addWidget(self.input)
-        input_row.addWidget(self.add_btn)
-        main_layout.addLayout(input_row)
+        self.input.setPlaceholderText("Enter task...")
+        self.add_btn = QPushButton("Add")
+        row.addWidget(self.input)
+        row.addWidget(self.add_btn)
+        layout.addLayout(row)
 
-        self.list_widget = QListWidget()
-        main_layout.addWidget(self.list_widget)
+        self.list = QListWidget()
+        layout.addWidget(self.list)
 
-        self._items = {}
-
+        self.items = {}
         self.client = ZMQClient()
-        self.client.emitter.broadcast.connect(self.on_broadcast)
+        self.client.emitter.broadcast.connect(self.handle_update)
 
-        self.add_btn.clicked.connect(self.on_add_clicked)
+        self.add_btn.clicked.connect(self.add_task)
 
-    def on_add_clicked(self):
+    def add_task(self):
         name = self.input.text().strip()
-        if not name:
-            QMessageBox.warning(self, "Empty task", "Please enter a task name.")
-            return
-        self.client.send_action("add", name=name)
-        self.input.clear()
+        if name:
+            self.client.send_action("add", name)
+            self.input.clear()
 
-    def _create_row_widget(self, name, status):
+    def make_item(self, name, status):
         widget = QWidget()
-        layout = QHBoxLayout()
-        layout.setContentsMargins(6, 3, 6, 3)
+        layout = QHBoxLayout(widget)
 
         label = QLabel(name)
-        label.setMinimumWidth(220)
-
-
         combo = QComboBox()
         combo.addItems(["Pending", "Completed"])
         combo.setCurrentText(status)
-        combo.currentTextChanged.connect(lambda new, n=name: self._on_status_changed(n, new))
+        combo.currentTextChanged.connect(lambda _: self.client.send_action("toggle", name))
 
         delete_btn = QPushButton("🗑")
-        delete_btn.setFixedWidth(36)
-        delete_btn.clicked.connect(lambda _, n=name: self._on_delete_clicked(n))
+        delete_btn.clicked.connect(lambda: self.client.send_action("delete", name))
 
         layout.addWidget(label)
         layout.addStretch()
         layout.addWidget(combo)
         layout.addWidget(delete_btn)
-        widget.setLayout(layout)
         return widget, combo
 
-    def _add_item(self, name, status):
-        if name in self._items:
-            self._update_item(name, status)
-            return
-        item = QListWidgetItem()
-        widget, combo = self._create_row_widget(name, status)
-        item.setSizeHint(widget.sizeHint())
-        self.list_widget.addItem(item)
-        self.list_widget.setItemWidget(item, widget)
-        self._items[name] = (item, widget, combo)
+    def upsert(self, name, status):
+        if name in self.items:
+            _, _, combo = self.items[name]
+            combo.blockSignals(True)
+            combo.setCurrentText(status)
+            combo.blockSignals(False)
+        else:
+            item = QListWidgetItem()
+            widget, combo = self.make_item(name, status)
+            item.setSizeHint(widget.sizeHint())
+            self.list.addItem(item)
+            self.list.setItemWidget(item, widget)
+            self.items[name] = (item, widget, combo)
 
-    def _update_item(self, name, status):
-        if name not in self._items:
-            self._add_item(name, status)
-            return
-        item, widget, combo = self._items[name]
-
-        combo.blockSignals(True)
-        combo.setCurrentText(status)
-        combo.blockSignals(False)
-
-    def _remove_item(self, name):
-        if name not in self._items:
-            return
-        item, widget, combo = self._items.pop(name)
-        for i in range(self.list_widget.count()):
-            if self.list_widget.item(i) is item:
-                self.list_widget.takeItem(i)
-                return
-
-
-    def _on_status_changed(self, name, new_status):
-
-        self.client.send_action("toggle", name=name)
-
-    def _on_delete_clicked(self, name):
-        self.client.send_action("delete", name=name)
+    def remove(self, name):
+        if name in self.items:
+            item, widget, combo = self.items.pop(name)
+            self.list.takeItem(self.list.row(item))
 
     @Slot(dict)
-    def on_broadcast(self, msg: dict):
-        mtype = msg.get("type")
-        payload = msg.get("payload", {})
+    def handle_update(self, msg):
+        t = msg["type"]
+        p = msg["payload"]
 
-        if mtype == "add":
-            name = payload.get("name")
-            status = payload.get("status", "Pending")
-            self._add_item(name, status)
-
-        elif mtype == "toggle":
-            name = payload.get("name")
-            status = payload.get("status", "Pending")
-            self._update_item(name, status)
-
-        elif mtype == "delete":
-            name = payload.get("name")
-            self._remove_item(name)
-
-        elif mtype == "snapshot":
-            tasks = payload.get("tasks", [])
-            snap_names = {t["name"] for t in tasks}
-            local_names = set(self._items.keys())
-            for missing in local_names - snap_names:
-                self._remove_item(missing)
-            for t in tasks:
-                self._add_item(t["name"], t["status"])
-        else:
-            print("Unknown broadcast type:", mtype)
+        if t in ("add", "toggle"):
+            self.upsert(p["name"], p["status"])
+        elif t == "delete":
+            self.remove(p["name"])
+        elif t == "snapshot":
+            self.list.clear()
+            self.items.clear()
+            for tsk in p["tasks"]:
+                self.upsert(tsk["name"], tsk["status"])

@@ -1,77 +1,120 @@
 import zmq
 import time
 import json
+import os
+import sys   # <-- ensures live terminal output
+import sqlite3
 
 PUB_BIND = "tcp://*:5556"
 PULL_BIND = "tcp://*:5557"
 
+
+def init_db():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    db_path = os.path.join(base_dir, "tasks.db")
+
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS tasks (
+            name TEXT PRIMARY KEY,
+            status TEXT NOT NULL
+        );
+    """)
+    conn.commit()
+    return conn
+
+
+def load_tasks(conn):
+    cursor = conn.cursor()
+    cursor.execute("SELECT name, status FROM tasks")
+    return {name: status for name, status in cursor.fetchall()}
+
+
+def save_task(conn, name, status):
+    cursor = conn.cursor()
+    cursor.execute("REPLACE INTO tasks (name, status) VALUES (?, ?)", (name, status))
+    conn.commit()
+
+
+def delete_task_db(conn, name):
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM tasks WHERE name=?", (name,))
+    conn.commit()
+
+
+
 def make_pub_message(msg_type, payload):
     return json.dumps({"type": msg_type, "payload": payload})
+
+
 
 def run_server():
     context = zmq.Context()
 
-
-    pub_socket = context.socket(zmq.PUB)
-    pub_socket.setsockopt(zmq.IMMEDIATE, 1)
-    pub_socket.bind(PUB_BIND)
-
+    # Server broadcasts updates
+    pub = context.socket(zmq.PUB)
+    pub.bind(PUB_BIND)
     time.sleep(0.5)
 
-    pull_socket = context.socket(zmq.PULL)
-    pull_socket.setsockopt(zmq.IMMEDIATE, 1)
-    pull_socket.bind(PULL_BIND)
 
-    print("Server running. PUB on 5556, PULL on 5557")
+    pull = context.socket(zmq.PULL)
+    pull.bind(PULL_BIND)
 
-    tasks = {}
+    print("Server started ")
+    sys.stdout.flush()
+
+    conn = init_db()
+    tasks = load_tasks(conn)
+
+    pub.send_string(make_pub_message("snapshot", {
+        "tasks": [{"name": n, "status": s} for n, s in tasks.items()]
+    }))
+    print("Tasks loaded from DB")
+    sys.stdout.flush()
 
     while True:
         try:
-            msg = pull_socket.recv_json()
-            action = msg.get("action")
-            name = msg.get("name")
+            msg = pull.recv_json(flags=zmq.NOBLOCK)
+        except zmq.Again:
+            time.sleep(0.05)
+            continue
 
-            if action == "add":
-                if name and name not in tasks:
-                    tasks[name] = "Pending"
-                    pub_msg = make_pub_message("add", {"name": name, "status": "Pending"})
-                    pub_socket.send_string(pub_msg)
-                    print(f"[{time.strftime('%H:%M:%S')}] ADD {name}")
-                else:
-                    print(f"[{time.strftime('%H:%M:%S')}] ADD ignored or exists: {name}")
+        action = msg.get("action")
+        name = msg.get("name")
 
-            elif action == "toggle":
-                if name in tasks:
-                    new_status = "Completed" if tasks[name] == "Pending" else "Pending"
-                    tasks[name] = new_status
-                    pub_msg = make_pub_message("toggle", {"name": name, "status": new_status})
-                    pub_socket.send_string(pub_msg)
-                    print(f"[{time.strftime('%H:%M:%S')}] TOGGLE {name} -> {new_status}")
-                else:
-                    print(f"[{time.strftime('%H:%M:%S')}] TOGGLE ignored (not found): {name}")
+        if action == "add":
+            if name not in tasks:
+                tasks[name] = "Pending"
+                save_task(conn, name, "Pending")
+                pub.send_string(make_pub_message("add", {"name": name, "status": "Pending"}))
+                print(f"[ADD] {name}")
+                sys.stdout.flush()
 
-            elif action == "delete":
-                if name in tasks:
-                    del tasks[name]
-                    pub_msg = make_pub_message("delete", {"name": name})
-                    pub_socket.send_string(pub_msg)
-                    print(f"[{time.strftime('%H:%M:%S')}] DELETE {name}")
-                else:
-                    print(f"[{time.strftime('%H:%M:%S')}] DELETE ignored (not found): {name}")
+        elif action == "toggle":
+            if name in tasks:
+                new_status = "Completed" if tasks[name] == "Pending" else "Pending"
+                tasks[name] = new_status
+                save_task(conn, name, new_status)
+                pub.send_string(make_pub_message("toggle", {"name": name, "status": new_status}))
+                print(f"[TOGGLE] {name} → {new_status}")
+                sys.stdout.flush()
 
-            elif action == "sync":
-                snapshot = [{"name": n, "status": s} for n, s in tasks.items()]
-                pub_msg = make_pub_message("snapshot", {"tasks": snapshot})
-                pub_socket.send_string(pub_msg)
-                print(f"[{time.strftime('%H:%M:%S')}] SNAPSHOT sent (sync request)")
+        elif action == "delete":
+            if name in tasks:
+                del tasks[name]
+                delete_task_db(conn, name)
+                pub.send_string(make_pub_message("delete", {"name": name}))
+                print(f"[DELETE] {name}")
+                sys.stdout.flush()
 
-            else:
-                print(f"[{time.strftime('%H:%M:%S')}] Unknown action: {action}")
+        elif action == "sync":
+            pub.send_string(make_pub_message("snapshot", {
+                "tasks": [{"name": n, "status": s} for n, s in tasks.items()]
+            }))
+            print("[SYNC] Snapshot re-sent")
+            sys.stdout.flush()
 
-        except Exception as e:
-            print("Server error:", e)
-            time.sleep(0.2)
 
 if __name__ == "__main__":
     run_server()
